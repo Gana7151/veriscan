@@ -1,0 +1,16 @@
+# Python 3.10
+# PyTorch is installed separately for the RTX 5050 (Blackwell, sm_120) -- needs 2.7+ with CUDA 12.8 wheels:
+#   pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128
+# facenet-pytorch pins an old torch, so install it without dependencies:
+#   pip install facenet-pytorch --no-deps
+numpy>=1.26
+pandas>=2.2
+scikit-learn>=1.4
+opencv-python>=4.9
+matplotlib>=3.8
+tqdm>=4.66
+Pillow>=10.0
+onnx>=1.16
+onnxruntime>=1.19
+ipykernel>=6.29
+ipython>=8.20

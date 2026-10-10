@@ -1,0 +1,25 @@
+{
+  "140k_csv_crosscheck": {
+    "train": {
+      "csv_rows": 100000,
+      "folder_rows": 100000,
+      "fake_rows": 50000
+    },
+    "valid": {
+      "csv_rows": 20000,
+      "folder_rows": 20000,
+      "fake_rows": 10000
+    },
+    "test": {
+      "csv_rows": 20000,
+      "folder_rows": 20000,
+      "fake_rows": 10000
+    }
+  },
+  "rffd_duplicates_dropped": 2041,
+  "celebdf_list": {
+    "listed": 518,
+    "matched_on_disk": 518,
+    "list_polarity": "1=real"
+  }
+}
