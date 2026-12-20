@@ -21,5 +21,10 @@
     "listed": 518,
     "matched_on_disk": 518,
     "list_polarity": "1=real"
+  },
+  "celebdf_identity_overlap": {
+    "identities_in_train_val": 59,
+    "identities_in_test": 56,
+    "shared": 56
   }
 }

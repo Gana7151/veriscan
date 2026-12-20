@@ -8,15 +8,25 @@ import torch.nn.functional as F
 import torch.optim as optim
 from tqdm.auto import tqdm
 
-from .config import cfg_hash
+from .config import cfg_hash, run_suffix, tagged
 from .evaluate import autocast_ctx, predict, safe_auc
 
-BASE_KEYS = ["aug_profile", "seed", "image_size", "amp_dtype", "weight_decay", "grad_clip", "margin_frac", "early_stopping"]
+BASE_KEYS = ["aug_profile", "seed", "image_size", "amp_dtype", "weight_decay", "grad_clip", "margin_frac", "early_stopping",
+             "data_tag", "holdout_datasets", "video_train_frames", "video_train_frames_real",
+             "rffd_oversample", "gate_balance", "gate_min_weight", "branch_drop_p", "branch_drop_p_stage3", "run_tag"]
 
 
 def _ckpt_paths(cfg, name):
-    d, prof = cfg["checkpoints_dir"], cfg["aug_profile"]
-    return d / f"{name}_{prof}_last.pt", d / f"{name}_{prof}.pt"
+    d, prof, suf = cfg["checkpoints_dir"], cfg["aug_profile"], run_suffix(cfg)
+    return d / f"{name}_{prof}{suf}_last.pt", d / f"{name}_{prof}{suf}.pt"
+
+
+def gate_balance_loss(w: torch.Tensor, cfg: dict) -> torch.Tensor:
+    lam = float(cfg.get("gate_balance", 0.0))
+    min_w = float(cfg.get("gate_min_weight", 0.15))
+    if lam <= 0.0:
+        return w.new_zeros(())
+    return lam * F.relu(min_w - w.float().mean(dim=0)).sum()
 
 
 def _snapshot(model, prefixes):
@@ -109,9 +119,9 @@ def stage1(model, loaders, cfg, force=False):
     sched = optim.lr_scheduler.CosineAnnealingLR(opt, T_max=cfg["epochs_stage1"])
 
     def step(batch):
-        img, cooc, y = _to_device(batch, device)
+        img, y = _to_device(batch, device)
         with autocast_ctx(cfg, device):
-            fs, ft, fc = model.extract(img, cooc)
+            fs, ft, fc = model.extract(img)
             bl = model.aux_logits(fs, ft, fc)
         return sum(F.cross_entropy(bl[:, k].float(), y) for k in range(3))
 
@@ -137,22 +147,32 @@ def stage2(model, loaders, cfg, use_gate: bool = True, force=False):
     model.fusion.reset()
     opt = optim.AdamW(params, lr=cfg["lr_stage2"], weight_decay=cfg["weight_decay"])
     sched = optim.lr_scheduler.CosineAnnealingLR(opt, T_max=cfg["epochs_stage2"])
+    drop_p = float(cfg.get("branch_drop_p", 0.25))
 
     def train_mode(m):
         m.eval()
         m.fusion.train()
 
     def step(batch):
-        img, cooc, y = _to_device(batch, device)
+        img, y = _to_device(batch, device)
         with torch.no_grad(), autocast_ctx(cfg, device):
-            fs, ft, fc = model.extract(img, cooc)
+            fs, ft, fc = model.extract(img)
         with autocast_ctx(cfg, device):
-            logits, _ = model.fusion(fs.float(), ft.float(), fc.float())
-        return F.cross_entropy(logits.float(), y)
+            logits, w = model.fusion(fs.float(), ft.float(), fc.float(), branch_drop_p=drop_p)
+        loss = F.cross_entropy(logits.float(), y)
+        if use_gate:
+            loss = loss + gate_balance_loss(w, cfg)
+        return loss
 
     def evaluate():
         out = predict(model, loaders["val_es"], cfg, desc="val_es")
-        return {"auc_fused": safe_auc(out["y"], torch.softmax(torch.tensor(out["logits"]), -1)[:, 1].numpy())}
+        mw = out["weights"].mean(axis=0)
+        return {
+            "auc_fused": safe_auc(out["y"], torch.softmax(torch.tensor(out["logits"]), -1)[:, 1].numpy()),
+            "gate_sem": float(mw[0]),
+            "gate_tex": float(mw[1]),
+            "gate_cooc": float(mw[2]),
+        }
 
     return run_stage(name, cfg, model, loaders["val_fusion"], params, opt, sched, "cosine", step, evaluate,
                      {"auc_fused": ["fusion."]}, cfg["epochs_stage2"], cfg["patience_stage2"], train_mode,
@@ -171,17 +191,26 @@ def stage3(model, loaders, cfg, force=False):
                        {"params": others, "lr": cfg["lr_stage3_other"]}], weight_decay=cfg["weight_decay"])
     sched = optim.lr_scheduler.ReduceLROnPlateau(opt, mode="max", factor=0.5, patience=3)
     lam = cfg["aux_loss_weight"]
+    drop_p = float(cfg.get("branch_drop_p_stage3", 0.10))
 
     def step(batch):
-        img, cooc, y = _to_device(batch, device)
+        img, y = _to_device(batch, device)
         with autocast_ctx(cfg, device):
-            logits, _, bl = model(img, cooc)
+            fs, ft, fc = model.extract(img)
+            logits, w = model.fusion(fs, ft, fc, branch_drop_p=drop_p)
+            bl = model.aux_logits(fs, ft, fc)
         aux = sum(F.cross_entropy(bl[:, k].float(), y) for k in range(3))
-        return F.cross_entropy(logits.float(), y) + lam * aux
+        return F.cross_entropy(logits.float(), y) + lam * aux + gate_balance_loss(w, cfg)
 
     def evaluate():
         out = predict(model, loaders["val_es"], cfg, desc="val_es")
-        return {"auc_fused": safe_auc(out["y"], torch.softmax(torch.tensor(out["logits"]), -1)[:, 1].numpy())}
+        mw = out["weights"].mean(axis=0)
+        return {
+            "auc_fused": safe_auc(out["y"], torch.softmax(torch.tensor(out["logits"]), -1)[:, 1].numpy()),
+            "gate_sem": float(mw[0]),
+            "gate_tex": float(mw[1]),
+            "gate_cooc": float(mw[2]),
+        }
 
     return run_stage("stage3", cfg, model, loaders["train"], list(model.parameters()), opt, sched, "plateau", step,
                      evaluate, {"auc_fused": [""]}, cfg["epochs_stage3"], cfg["patience_stage3"],
@@ -205,10 +234,10 @@ def throughput_probe(model, loader, cfg):
     for batch in loader:
         if batch is None:
             continue
-        img, cooc, y = _to_device(batch, device)
+        img, y = _to_device(batch, device)
         opt.zero_grad(set_to_none=True)
         with autocast_ctx(cfg, device):
-            logits, _, bl = probe(img, cooc)
+            logits, _, bl = probe(img)
         loss = F.cross_entropy(logits.float(), y) + sum(F.cross_entropy(bl[:, k].float(), y) for k in range(3))
         loss.backward()
         opt.step()
@@ -227,7 +256,7 @@ def throughput_probe(model, loader, cfg):
     n_train = len(loader.dataset)
     result = {"images_per_sec": round(ips, 1), "train_images": n_train,
               "est_minutes_per_epoch": round(n_train / ips / 60, 1)}
-    (cfg["artifacts_dir"] / "throughput.json").write_text(json.dumps(result, indent=2))
+    (cfg["artifacts_dir"] / tagged(cfg, "throughput.json")).write_text(json.dumps(result, indent=2))
     del probe, opt
     if device.type == "cuda":
         torch.cuda.empty_cache()

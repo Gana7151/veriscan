@@ -30,9 +30,9 @@ def predict(model, loader, cfg: dict, desc: str = "predict") -> dict:
     for batch in tqdm(loader, desc=desc, leave=False):
         if batch is None:
             continue
-        img, cooc, y = batch
+        img, y = batch
         with autocast_ctx(cfg, device):
-            lg, w, bl = model(img.to(device, non_blocking=True), cooc.to(device, non_blocking=True))
+            lg, w, bl = model(img.to(device, non_blocking=True))
         ys.append(y.numpy())
         logits.append(lg.float().cpu().numpy())
         branch.append(torch.softmax(bl.float(), dim=-1)[..., 1].cpu().numpy())
@@ -167,11 +167,9 @@ def video_scores(model, df: pd.DataFrame, cfg: dict, temperature: float) -> dict
         if len(faces) == 0:
             excluded += 1
             continue
-        tens = [to_model_tensors(f) for f in faces]
-        img = torch.stack([t[0] for t in tens]).to(device)
-        cooc = torch.stack([t[1] for t in tens]).to(device)
+        img = torch.stack([to_model_tensors(f) for f in faces]).to(device)
         with autocast_ctx(cfg, device):
-            lg, _, bl = model(img, cooc)
+            lg, _, bl = model(img)
         hyb = calibrated_p(lg.float().cpu().numpy(), temperature)
         bp = torch.softmax(bl.float(), dim=-1)[..., 1].cpu().numpy()
         per_frame = _variant_scores(bp, hyb)
@@ -232,4 +230,5 @@ def threshold_table(results: dict, thr: float) -> pd.DataFrame:
         rows.append(m)
     cols = ["dataset", "n", "n_real", "n_fake", "acc", "bal_acc", "tpr", "fpr", "tnr", "fnr"]
     return pd.DataFrame(rows)[cols]
+
 

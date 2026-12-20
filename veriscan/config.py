@@ -76,13 +76,37 @@ def make_config(project_root=None, **overrides) -> dict:
         "patience_stage3": 5,
         "probe_steps": 200,
         "fpr_target": 0.044,
+        "min_operational_threshold": 0.50,
         "bootstrap_n": 1000,
         "onnx_name": "veriscan_hybrid.onnx",
+        "run_tag": "",
+        "data_tag": "multi_v2",
+        "holdout_datasets": (),
+        "video_train_frames": 3,
+        "video_train_frames_real": 6,
+        "rffd_oversample": 1,
+        "gate_balance": 1.0,
+        "gate_min_weight": 0.15,
+        "branch_drop_p": 0.25,
+        "branch_drop_p_stage3": 0.10,
     }
     cfg.update(overrides)
     for key in ("checkpoints_dir", "cache_dir", "artifacts_dir"):
         Path(cfg[key]).mkdir(parents=True, exist_ok=True)
     return cfg
+
+
+def run_suffix(cfg: dict) -> str:
+    tag = cfg.get("run_tag", "")
+    return f"_{tag}" if tag else ""
+
+
+def tagged(cfg: dict, name: str) -> str:
+    suf = run_suffix(cfg)
+    if not suf:
+        return name
+    p = Path(name)
+    return f"{p.stem}{suf}{p.suffix}" if p.suffix else f"{name}{suf}"
 
 
 def cfg_hash(cfg: dict, keys) -> str:

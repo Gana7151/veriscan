@@ -163,7 +163,7 @@ def to_model_tensors(face_rgb: np.ndarray):
     x = torch.from_numpy(face).permute(2, 0, 1).float().div_(255.0)
     mean = torch.tensor(IMAGENET_MEAN).view(3, 1, 1)
     std = torch.tensor(IMAGENET_STD).view(3, 1, 1)
-    return (x - mean) / std, torch.from_numpy(cooc_tensor(face))
+    return (x - mean) / std
 
 
 def augment(rgb: np.ndarray, profile: str, rng: np.random.Generator) -> np.ndarray:

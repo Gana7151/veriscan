@@ -11,6 +11,7 @@ docx/
 
 # Caches and runtime artifacts
 cache/
+*.db
 __pycache__/
 *.py[cod]
 *$py.class

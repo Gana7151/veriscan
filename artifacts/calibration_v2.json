@@ -1,0 +1,7 @@
+{
+  "temperature": 2.2472496032714844,
+  "threshold": 0.8468912839889526,
+  "fpr_target": 0.044,
+  "aug_profile": "robust",
+  "run_tag": "v2"
+}

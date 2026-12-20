@@ -1,0 +1,36 @@
+{
+  "model_version": "veriscan-hybrid-2026-12-20-robust_v2",
+  "onnx_file": "veriscan_hybrid_v2.onnx",
+  "onnx_sha256": "9b5b0fbe0b4f409e01ed924ac5c8c45dc0ceb2652186f1b98a7084131025e0ab",
+  "temperature": 2.2472496032714844,
+  "threshold": 0.8468912839889526,
+  "margin_frac": 0.1859561075515611,
+  "image_size": 224,
+  "image_mean": [
+    0.485,
+    0.456,
+    0.406
+  ],
+  "image_std": [
+    0.229,
+    0.224,
+    0.225
+  ],
+  "cooc": {
+    "type": "in_graph_srm_residual",
+    "filters": 3,
+    "clamp": [
+      -3.0,
+      3.0
+    ]
+  },
+  "n_frames": 8,
+  "aug_profile": "robust",
+  "run_tag": "v2",
+  "holdout_datasets": [],
+  "headline_metrics": {
+    "rffd": 0.7947292380136988,
+    "ffpp": 0.9832795839507249,
+    "celebdf": 0.999454725710509
+  }
+}

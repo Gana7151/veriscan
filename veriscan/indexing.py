@@ -1,4 +1,5 @@
 import json
+import re
 from pathlib import Path
 
 import cv2
@@ -152,75 +153,143 @@ def assign_splits(manifest: pd.DataFrame, seed: int) -> pd.DataFrame:
     return m
 
 
-def assign_splits_70_30(manifest: pd.DataFrame, seed: int = 42) -> pd.DataFrame:
-    """
-    Re-partitions all four datasets to a 70% Train/Val, 30% Test split.
+_FFPP_ID = re.compile(r"^(\d{3})(?:_(\d{3}))?$")
+_CELEB_ID = re.compile(r"id(\d+)")
 
-    Rules:
-    - 140k: preserves folder-based splits (50/50 balance guaranteed by folder structure).
-            Moves some 'train' rows to 'test' to reach ~70% total Train+Val.
-            Subdivides 'valid' into val_fusion (50%) and val_es (50%, stratified).
-    - ffpp:    video-level random 70/30 split across all videos.
-    - celebdf: KEEPS officially listed test videos (split='test' from index_celebdf).
-               Only redistributes the 'unused' pool into train (59.5%) / val (10.5%).
-               This preserves the academic Celeb-DF v2 benchmark alignment.
-    - rffd: image-level split across all rows (index_rffd sets all as split='test').
+
+def _ffpp_group_keys(paths):
+    """Group FF++ videos that share a person, so no identity spans train and test.
+    000.mp4, 000_003.mp4 and 003_000.mp4 all land in one group (union-find over the numeric ids).
+    DeepFakeDetection videos are grouped by scene name."""
+    parent = {}
+
+    def find(x):
+        parent.setdefault(x, x)
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def union(a, b):
+        parent[find(a)] = find(b)
+
+    keys = {}
+    for p in paths:
+        stem = Path(p).stem
+        m = _FFPP_ID.match(stem)
+        if m:
+            a, b = m.group(1), m.group(2)
+            union("id" + a, "id" + (b or a))
+            keys[p] = ("id", "id" + a)
+        elif "__" in stem:
+            keys[p] = ("scene", "dfd:" + stem.split("__")[1])
+        else:
+            keys[p] = ("stem", "stem:" + stem)
+    return {p: (find(k) if kind == "id" else k) for p, (kind, k) in keys.items()}
+
+
+def _group_split(index, groups, rng, fracs):
+    """Assign whole groups to splits so row shares approximate `fracs` (dict split -> fraction)."""
+    index = np.asarray(index)
+    groups = np.asarray(groups, dtype=object)
+    uniq = sorted(set(groups.tolist()))
+    order = list(rng.permutation(len(uniq)))
+    total = len(index)
+    sizes = {g: int((groups == g).sum()) for g in uniq}
+    names = list(fracs)
+    bounds, acc = [], 0.0
+    for n in names:
+        acc += fracs[n]
+        bounds.append(acc * total)
+    out, seen, k = {}, 0, 0
+    for oi in order:
+        g = uniq[oi]
+        while k < len(names) - 1 and seen >= bounds[k]:
+            k += 1
+        out[g] = names[k]
+        seen += sizes[g]
+    return pd.Series([out[g] for g in groups], index=index)
+
+
+def assign_splits_70_30(manifest: pd.DataFrame, seed: int = 42, holdout=()) -> pd.DataFrame:
+    """
+    70% train/val, 30% test across the four datasets, with leakage guards.
+
+    - 140k: keep the folder split, move surplus train rows to test (train 70k), split valid into
+      val_fusion / val_es (stratified).
+    - ffpp: split by PERSON group (never by file): an identity never spans train and test.
+    - celebdf: the official test list is the test set, unchanged. The remaining ("unused") videos
+      become train (85%) / val (15%); none of them go to test, so Celeb-DF test == official benchmark.
+    - rffd: image-level 59.5 / 10.5 / 30 split.
+    - OOD validation groups are shared between val_fusion (Stage 2) and val_es (calibration / early
+      stopping), so the fusion gate sees video data and is not fit on 140k alone.
+    - holdout: dataset names kept entirely out of train/val (all rows -> test, or 'unused' for
+      Celeb-DF videos outside the official list). Use it for a true cross-dataset number.
     """
     m = manifest.copy()
     rng = np.random.default_rng(seed)
+    holdout = set(holdout or ())
 
-    # ── 140k: preserve folder structure, reduce train from 100k → 70k ──────────
-    idx_140k_train = m[(m.dataset == "140k") & (m.split == "train")].index.to_numpy()
-    rng.shuffle(idx_140k_train)
-    # Target: 70k train out of 140k total (50% train, 10% val, 40% test)
-    target_train = 70_000
-    n_move = max(0, len(idx_140k_train) - target_train)
-    m.loc[idx_140k_train[:n_move], "split"] = "test"
-    # Subdivide 'valid' (20k) → val_fusion (10k) + val_es (10k), stratified
-    valid_idx = m[(m.dataset == "140k") & (m.split == "valid")].index.to_numpy()
-    valid_labels = m.loc[valid_idx, "label"].to_numpy()
-    idx_fusion, idx_es = train_test_split(
-        valid_idx, test_size=0.5, stratify=valid_labels, random_state=seed
-    )
+    # 140k
+    idx_train = m[(m.dataset == "140k") & (m.split == "train")].index.to_numpy().copy()
+    rng.shuffle(idx_train)
+    n_move = max(0, len(idx_train) - 70_000)
+    m.loc[idx_train[:n_move], "split"] = "test"
+    valid_idx = m[(m.dataset == "140k") & (m.split == "valid")].index.to_numpy().copy()
+    idx_fusion, idx_es = train_test_split(valid_idx, test_size=0.5, stratify=m.loc[valid_idx, "label"].to_numpy(),
+                                          random_state=seed)
     m.loc[idx_fusion, "split"] = "val_fusion"
     m.loc[idx_es, "split"] = "val_es"
 
-    # ── FF++: video-level 70/30 split (all start as 'unused') ───────────────────
-    ffpp_sub  = m[m.dataset == "ffpp"].copy()
-    ffpp_vids = ffpp_sub["path"].unique()
-    rng.shuffle(ffpp_vids)
-    n_70 = int(0.70 * len(ffpp_vids))
-    train_v = set(ffpp_vids[:int(0.85 * n_70)])
-    val_v   = set(ffpp_vids[int(0.85 * n_70):n_70])
-    test_v  = set(ffpp_vids[n_70:])
-    m.loc[ffpp_sub[ffpp_sub.path.isin(train_v)].index, "split"] = "train"
-    m.loc[ffpp_sub[ffpp_sub.path.isin(val_v)].index,   "split"] = "val_es"
-    m.loc[ffpp_sub[ffpp_sub.path.isin(test_v)].index,  "split"] = "test"
+    def apply_three_way(idx, groups, name):
+        parts = _group_split(idx, groups, rng, {"train": 0.595, "val": 0.105, "test": 0.30})
+        val_idx = parts[parts == "val"].index.to_numpy()
+        val_groups = pd.Series(np.asarray(groups, dtype=object), index=np.asarray(idx)).loc[val_idx]
+        halves = _group_split(val_idx, val_groups.to_numpy(), rng, {"val_fusion": 0.5, "val_es": 0.5})
+        m.loc[parts[parts == "train"].index, "split"] = "train"
+        m.loc[parts[parts == "test"].index, "split"] = "test"
+        m.loc[halves.index, "split"] = halves.to_numpy()
 
-    # ── Celeb-DF: PRESERVE official test list; only split the 'unused' pool ─────
-    # index_celebdf() already set split='test' for List_of_testing_videos.txt entries.
-    # We ONLY redistribute rows with split='unused' — never touch existing 'test' rows.
-    celebdf_unused = m[(m.dataset == "celebdf") & (m.split == "unused")].copy()
-    unused_vids = celebdf_unused["path"].unique()
-    rng.shuffle(unused_vids)
-    n_70u = int(0.70 * len(unused_vids))
-    celebdf_train_v = set(unused_vids[:int(0.85 * n_70u)])
-    celebdf_val_v   = set(unused_vids[int(0.85 * n_70u):n_70u])
-    celebdf_test_v  = set(unused_vids[n_70u:])
-    m.loc[celebdf_unused[celebdf_unused.path.isin(celebdf_train_v)].index, "split"] = "train"
-    m.loc[celebdf_unused[celebdf_unused.path.isin(celebdf_val_v)].index,   "split"] = "val_es"
-    m.loc[celebdf_unused[celebdf_unused.path.isin(celebdf_test_v)].index,  "split"] = "test"
-    # Officially listed test videos (split='test') are left untouched above.
+    # FF++
+    ff = m[m.dataset == "ffpp"]
+    if len(ff):
+        if "ffpp" in holdout:
+            m.loc[ff.index, "split"] = "test"
+        else:
+            gmap = _ffpp_group_keys(ff.path.tolist())
+            apply_three_way(ff.index.to_numpy(), ff.path.map(gmap).to_numpy(), "ffpp")
+            chk = m.loc[ff.index].assign(g=ff.path.map(gmap)).groupby("g").split.nunique()
+            if (chk > 1).any():
+                raise AssertionError("FF++ identity group spans several splits")
 
-    # ── RFFD: image-level split (index_rffd sets all rows as split='test') ───────
-    rffd_idx = m[m.dataset == "rffd"].index.to_numpy()
-    rng.shuffle(rffd_idx)
-    n_70 = int(0.70 * len(rffd_idx))
-    m.loc[rffd_idx[:int(0.85 * n_70)], "split"] = "train"
-    m.loc[rffd_idx[int(0.85 * n_70):n_70], "split"] = "val_es"
-    m.loc[rffd_idx[n_70:], "split"] = "test"
+    # Celeb-DF
+    cd = m[m.dataset == "celebdf"]
+    if len(cd):
+        pool = cd[cd.split == "unused"]
+        if "celebdf" in holdout:
+            pass  # pool stays 'unused'; official list stays 'test'
+        elif len(pool):
+            ident = pool.path.map(lambda p: "|".join(sorted(set(_CELEB_ID.findall(Path(p).stem)))))
+            parts = _group_split(pool.index.to_numpy(), ident.to_numpy(), rng, {"train": 0.85, "val_es": 0.15})
+            m.loc[parts.index, "split"] = parts.to_numpy()
+
+    # RFFD
+    rf = m[m.dataset == "rffd"]
+    if len(rf):
+        if "rffd" in holdout:
+            m.loc[rf.index, "split"] = "test"
+        else:
+            apply_three_way(rf.index.to_numpy(), rf.path.to_numpy(), "rffd")
 
     return m
+
+
+def celebdf_identity_overlap(m: pd.DataFrame) -> dict:
+    cd = m[m.dataset == "celebdf"]
+    ids = lambda s: {i for p in cd[cd.split.isin(s)].path for i in _CELEB_ID.findall(Path(p).stem)}
+    train_ids, test_ids = ids(["train", "val_es", "val_fusion"]), ids(["test"])
+    return {"identities_in_train_val": len(train_ids), "identities_in_test": len(test_ids),
+            "shared": len(train_ids & test_ids)}
 
 
 def check_manifest(m: pd.DataFrame) -> pd.DataFrame:
@@ -270,11 +339,13 @@ def build_manifest(cfg: dict):
     df_ffpp = index_ffpp(models / "FaceForensics++_C23", cfg, skipped)
     df_celeb, report["celebdf_list"] = index_celebdf(models / "Celeb DF (v2)", skipped)
     manifest = pd.concat([df_140k, df_rffd, df_ffpp, df_celeb], ignore_index=True)
-    manifest = assign_splits_70_30(manifest, cfg["seed"])
+    manifest = assign_splits_70_30(manifest, cfg["seed"], tuple(cfg.get("holdout_datasets", ())))
     counts = check_manifest(manifest)
+    report["celebdf_identity_overlap"] = celebdf_identity_overlap(manifest)
     cache = Path(cfg["cache_dir"])
     manifest.to_csv(cache / "manifest.csv", index=False)
     pd.DataFrame(skipped, columns=["path", "reason"]).to_csv(cache / "skipped_files.csv", index=False)
     (Path(cfg["artifacts_dir"]) / "manifest_report.json").write_text(json.dumps(report, indent=2, default=str))
     return manifest, counts, report
+
 

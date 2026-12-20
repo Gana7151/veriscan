@@ -42,25 +42,31 @@ class DeepfakeDataset(Dataset):
         out = self._cropper.process(rgb, CROP_MODE.get(self.datasets[i], "detect"))
         if out is None:
             return None
-        img, cooc = to_model_tensors(out["face"])
-        return img, cooc, self.labels[i]
+        img = to_model_tensors(out["face"])
+        return img, self.labels[i]
 
 
 def collate_skip_none(batch):
     batch = [b for b in batch if b is not None]
     if not batch:
         return None
-    imgs, coocs, labels = zip(*batch)
-    return torch.stack(imgs), torch.stack(coocs), torch.tensor(labels, dtype=torch.long)
+    imgs, labels = zip(*batch)
+    return torch.stack(imgs), torch.tensor(labels, dtype=torch.long)
+
+
+def _worker_init(worker_id):
+    import cv2
+    cv2.setNumThreads(0)
+    torch.set_num_threads(1)
 
 
 def make_loader(df, cfg: dict, train: bool, batch_size: int, shuffle: bool):
     ds = DeepfakeDataset(df, cfg, train=train)
     nw = cfg["num_workers"]
-    kwargs = dict(persistent_workers=True, prefetch_factor=4) if nw > 0 else {}
+    kwargs = dict(persistent_workers=train, prefetch_factor=2) if nw > 0 else {}
     return DataLoader(ds, batch_size=batch_size, shuffle=shuffle, num_workers=nw,
                       pin_memory=torch.cuda.is_available(), drop_last=train,
-                      collate_fn=collate_skip_none, **kwargs)
+                      collate_fn=collate_skip_none, worker_init_fn=_worker_init, **kwargs)
 
 
 def build_loaders(manifest, cfg: dict) -> dict:
@@ -82,15 +88,27 @@ def _video_cache_path(cfg: dict, path: str):
     return Path(cfg["cache_dir"]) / "video_crops" / f"{key}.npz"
 
 
+def _frame_manifest_key(video_manifest: pd.DataFrame, cfg: dict) -> str:
+    payload = "|".join(f"{p}:{s}:{l}" for p, s, l in zip(video_manifest.path, video_manifest.split, video_manifest.label))
+    payload += f"|{cfg.get('video_train_frames', 3)}|{cfg.get('video_train_frames_real', 6)}|{cfg['margin_frac']}"
+    return hashlib.sha1(payload.encode()).hexdigest()[:12]
+
+
 def build_video_frame_manifest(manifest: pd.DataFrame, cfg: dict) -> pd.DataFrame:
     """
-    Reads pre-built .npz frame archives and returns a flat DataFrame of
-    individual frame .jpg paths compatible with DeepfakeDataset (image-mode).
+    Flatten cached video face crops (cache/video_crops/*.npz) into per-frame PNG files for training.
 
-    NOTE: rows have dataset='140k' so DeepfakeDataset uses CROP_MODE
-    'assume_cropped' (faces are already cropped 224x224 — no re-detection needed).
+    - Frames are saved as PNG (lossless): JPEG would give video frames a compression signature that
+      evaluation (which reads the raw crops) never sees.
+    - Real videos contribute `video_train_frames_real` frames, fake videos `video_train_frames`,
+      which offsets the heavy fake skew of FF++ / Celeb-DF.
+    - The CSV cache is keyed by the split assignment, so a changed split can never reuse a stale file.
+    - Rows use dataset='140k' so DeepfakeDataset treats them as already-cropped faces.
     """
-    manifest_cache = Path(cfg["cache_dir"]) / "video_frames_manifest.csv"
+    video_manifest = manifest[(manifest.media_type == "video") &
+                              (manifest.split.isin(["train", "val_es", "val_fusion"]))]
+    key = _frame_manifest_key(video_manifest, cfg)
+    manifest_cache = Path(cfg["cache_dir"]) / f"video_frames_manifest_{key}.csv"
     if manifest_cache.exists():
         df_cached = pd.read_csv(manifest_cache)
         if not df_cached.empty:
@@ -98,36 +116,22 @@ def build_video_frame_manifest(manifest: pd.DataFrame, cfg: dict) -> pd.DataFram
 
     frames_dir = Path(cfg["cache_dir"]) / "video_frames"
     frames_dir.mkdir(parents=True, exist_ok=True)
+    n_fake, n_real = cfg.get("video_train_frames", 3), cfg.get("video_train_frames_real", 6)
     rows = []
-    video_manifest = manifest[
-        (manifest.media_type == "video") &
-        (manifest.split.isin(["train", "val_es", "val_fusion"]))
-    ]
     for _, row in video_manifest.iterrows():
         cp = _video_cache_path(cfg, row.path)
         if not cp.exists():
             continue
-        z = np.load(cp)
-        faces = z["faces"]          # (N, 224, 224, 3) uint8
-        n_use = min(cfg.get("video_train_frames", 3), len(faces))
-        # Pick evenly-spaced frames to avoid temporal clustering
-        idxs = np.linspace(0, len(faces) - 1, n_use, dtype=int)
-        for fi in idxs:
-            frame_path = frames_dir / f"{cp.stem}_f{fi:02d}.jpg"
+        faces = np.load(cp)["faces"]
+        n_use = min(n_real if int(row.label) == 0 else n_fake, len(faces))
+        if n_use == 0:
+            continue
+        for fi in np.linspace(0, len(faces) - 1, n_use, dtype=int):
+            frame_path = frames_dir / f"{cp.stem}_f{int(fi):02d}.png"
             if not frame_path.exists():
-                cv2.imwrite(str(frame_path),
-                            cv2.cvtColor(faces[fi], cv2.COLOR_RGB2BGR))
-            rows.append({
-                "path":       str(frame_path),
-                "label":      int(row.label),
-                # Use '140k' so DeepfakeDataset picks CROP_MODE='assume_cropped'.
-                # Faces are already cropped — re-running MTCNN would silently drop items.
-                "dataset":    "140k",
-                "media_type": "image",
-                "split":      row.split,
-                "subtype":    row.subtype,
-                "size_bytes": 0,
-            })
+                cv2.imwrite(str(frame_path), cv2.cvtColor(faces[fi], cv2.COLOR_RGB2BGR))
+            rows.append({"path": str(frame_path), "label": int(row.label), "dataset": "140k",
+                         "media_type": "image", "split": row.split, "subtype": row.subtype, "size_bytes": 0})
     df_out = pd.DataFrame(rows)
     if not df_out.empty:
         df_out.to_csv(manifest_cache, index=False)
@@ -135,21 +139,30 @@ def build_video_frame_manifest(manifest: pd.DataFrame, cfg: dict) -> pd.DataFram
 
 
 def build_loaders_multimodal(manifest: pd.DataFrame, cfg: dict) -> dict:
-    """
-    Extended version of build_loaders() that combines 140k + RFFD images
-    with pre-extracted video frames from FF++ and Celeb-DF.
-    """
-    img_manifest = manifest[manifest.media_type == "image"]   # 140k + RFFD
-    vid_frames   = build_video_frame_manifest(manifest, cfg)  # FF++ + Celeb-DF
-    combined     = pd.concat([img_manifest, vid_frames], ignore_index=True)
+    """140k + RFFD images plus pre-extracted FF++ / Celeb-DF frames, with a leakage check."""
+    img_manifest = manifest[(manifest.media_type == "image") & (manifest.split != "unused")]
+    vid_frames = build_video_frame_manifest(manifest, cfg)
+    combined = pd.concat([img_manifest, vid_frames], ignore_index=True)
+    train_paths = set(combined[combined.split == "train"].path)
+    leaked = train_paths & set(combined[combined.split == "test"].path)
+    if leaked:
+        raise AssertionError(f"{len(leaked)} files appear in both train and test")
+    oversample = int(cfg.get("rffd_oversample", 1))
+    if oversample > 1:
+        rffd_tr = combined[(combined.split == "train") & (combined.dataset == "rffd")]
+        if not rffd_tr.empty:
+            combined = pd.concat([combined] + [rffd_tr] * (oversample - 1), ignore_index=True)
+    print(combined.groupby(["split", "label"]).size().unstack(fill_value=0).assign(
+        fake_frac=lambda d: (d[1] / (d[0] + d[1])).round(3)))
 
     def part(s):
         return combined[combined.split == s]
 
     return {
         "train":      make_loader(part("train"),      cfg, True,  cfg["batch_size_stage1"], True),
-        "val_fusion": make_loader(part("val_fusion"),  cfg, True,  cfg["batch_size_stage2"], True),
-        "val_es":     make_loader(part("val_es"),      cfg, False, cfg["batch_size_eval"],   False),
-        "test":       make_loader(part("test"),        cfg, False, cfg["batch_size_eval"],   False),
+        "val_fusion": make_loader(part("val_fusion"), cfg, True,  cfg["batch_size_stage2"], True),
+        "val_es":     make_loader(part("val_es"),     cfg, False, cfg["batch_size_eval"],   False),
+        "test":       make_loader(part("test"),       cfg, False, cfg["batch_size_eval"],   False),
     }
+
 

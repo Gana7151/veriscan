@@ -33,12 +33,12 @@ class GradCAM:
         if output.requires_grad:
             output.register_hook(lambda g: setattr(self, "gradients", g))
 
-    def generate(self, image: torch.Tensor, cooc: torch.Tensor) -> np.ndarray:
+    def generate(self, image: torch.Tensor) -> np.ndarray:
         self.model.eval()
         self.activations = self.gradients = None
         with torch.enable_grad():
             x = image.detach().clone().float().requires_grad_(True)
-            logits, _, _ = self.model(x, cooc.detach().float())
+            logits, _, _ = self.model(x)
             self.model.zero_grad(set_to_none=True)
             logits[0, 1].backward()
         if self.gradients is None:
@@ -93,12 +93,12 @@ class EvidenceEngine:
         self.T = meta["temperature"]
         self.thr = meta["threshold"]
 
-    def _infer(self, img: torch.Tensor, cooc: torch.Tensor):
+    def _infer(self, img: torch.Tensor):
         if self.session is not None:
-            lg, w, bl = self.session.run(None, {"image": img.numpy(), "cooc_tensor": cooc.numpy()})
+            lg, w, bl = self.session.run(None, {"image": img.numpy()})
         else:
             with torch.no_grad():
-                lg, w, bl = [t.float().cpu().numpy() for t in self.model(img.to(self.device), cooc.to(self.device))]
+                lg, w, bl = [t.float().cpu().numpy() for t in self.model(img.to(self.device))]
         p = torch.softmax(torch.tensor(lg) / self.T, dim=-1)[:, 1].numpy()
         bp = torch.softmax(torch.tensor(bl), dim=-1)[..., 1].numpy()
         return p, w, bp
@@ -106,7 +106,9 @@ class EvidenceEngine:
     def _limitations(self):
         m = self.meta.get("headline_metrics", {})
         measured = ", ".join(f"{k} AUC {v:.2f}" for k, v in m.items()) if m else "not yet measured"
-        return [f"Trained on StyleGAN faces; measured AUC on other datasets: {measured}.",
+        holdout = set(self.meta.get("holdout_datasets", []))
+        trained = ["140k"] + [d for d in ("ffpp", "celebdf", "rffd") if d not in holdout]
+        return [f"Trained on {', '.join(trained)} training splits; AUC on test splits: {measured}.",
                 "Only the largest face in the media is analysed.", "Not a legal or forensic determination."]
 
     def _bundle(self, media_type, p, thr, w, bp, spatial, temporal):
@@ -121,10 +123,10 @@ class EvidenceEngine:
                              "summary": _summary(p, thr, bp)},
                 "limitations": self._limitations(), "disclaimer": DISCLAIMER}
 
-    def _spatial(self, face, img, cooc, landmarks, want_cam):
+    def _spatial(self, face, img, landmarks, want_cam):
         if not want_cam:
             return {"gradcam_available": False}
-        heat = self.gradcam.generate(img, cooc)
+        heat = self.gradcam.generate(img)
         return {"gradcam_available": True, "source": "semantic_branch_layer4",
                 "overlay_base64": png_data_uri(overlay_heatmap(face, heat)),
                 "focal_regions": [r] if (r := focal_region(heat, landmarks)) else []}
@@ -140,10 +142,9 @@ class EvidenceEngine:
         out = self.cropper.process(rgb, "assume_cropped" if assume_cropped else "detect")
         if out is None:
             return {"schema_version": 2, "status": "no_face", "media_type": "image", "disclaimer": DISCLAIMER}
-        img, cooc = to_model_tensors(out["face"])
-        img, cooc = img.unsqueeze(0), cooc.unsqueeze(0)
-        p, w, bp = self._infer(img, cooc)
-        spatial = self._spatial(out["face"], img.to(self.device), cooc.to(self.device), out["landmarks"], p[0] >= self.thr)
+        img = to_model_tensors(out["face"]).unsqueeze(0)
+        p, w, bp = self._infer(img)
+        spatial = self._spatial(out["face"], img.to(self.device), out["landmarks"], p[0] >= self.thr)
         return self._bundle("image", p[0], self.thr, w[0], bp[0], spatial, None)
 
     def analyze_video(self, path) -> dict:
@@ -155,16 +156,15 @@ class EvidenceEngine:
                 meta_rows.append((idx, ts))
         if not faces:
             return {"schema_version": 2, "status": "inconclusive", "media_type": "video", "disclaimer": DISCLAIMER}
-        tens = [to_model_tensors(f["face"]) for f in faces]
-        img, cooc = torch.stack([t[0] for t in tens]), torch.stack([t[1] for t in tens])
-        p, w, bp = self._infer(img, cooc)
+        img = torch.stack([to_model_tensors(f["face"]) for f in faces])
+        p, w, bp = self._infer(img)
         score = float(p.mean())
         order = np.argsort(p)[::-1]
         top = [{"frame_index": int(meta_rows[i][0]), "timestamp_sec": round(float(meta_rows[i][1]), 2),
                 "fake_score": round(float(p[i]), 4)} for i in order[:3]]
         worst = int(order[0])
         spatial = self._spatial(faces[worst]["face"], img[worst:worst + 1].to(self.device),
-                                cooc[worst:worst + 1].to(self.device), faces[worst]["landmarks"], score >= self.thr)
+                                faces[worst]["landmarks"], score >= self.thr)
         temporal = {"frames_requested": self.cfg["video_frames"], "frames_used": len(faces),
                     "top_suspicious_frames": top, "score_std": round(float(p.std()), 4), "aggregation": "mean"}
         return self._bundle("video", score, self.thr, w.mean(axis=0), bp.mean(axis=0), spatial, temporal)
